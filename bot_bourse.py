@@ -16,6 +16,9 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"BoursicoBot OK")
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
     def log_message(self, format, *args):
         pass
 
@@ -345,12 +348,10 @@ def evaluer_signal_achat(d):
     cours = d["cours"]
     potentiel = d["resistance"] >= cours * 1.04
 
-    # 1. Décollage Momentum + Volume anormal (+8% à +25% avec volume >= 3x la moyenne 20j)
     decollage_momentum = (8.0 <= d.get("var_pct", 0) <= 25.0) and (d.get("vol_ratio", 0) >= 3.0) and (cours > d["sma20"])
     if decollage_momentum and potentiel:
         return f"🚀 DÉCOLLAGE MOMENTUM (+{d['var_pct']}% | Vol {d['vol_ratio']}x)"
 
-    # 2. Rebond technique sur support / Bollinger basse ou croisement MACD haussier
     zone_basse = (cours <= d["support"] * 1.05) or (cours <= d["boll_inf"] * 1.03)
     macd_reprend = d["hist"] > d["hist_prev"]
     tendance_hausse = (cours > d["sma20"]) and (d["hist"] > 0) and (d["hist_prev"] <= 0)
