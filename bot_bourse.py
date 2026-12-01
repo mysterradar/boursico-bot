@@ -220,6 +220,7 @@ def analyser_donnees_marche(ticker):
             closes = [c for c in quote.get("close", []) if c is not None]
             lows = [l for l in quote.get("low", []) if l is not None]
             highs = [h for h in quote.get("high", []) if h is not None]
+            volumes = [v for v in quote.get("volume", []) if v is not None]
 
             if len(closes) < 35:
                 return None
@@ -239,6 +240,14 @@ def analyser_donnees_marche(ticker):
                 cours = closes[-1]
 
             series_closes = closes[:-1] + [cours] if est_premarket else closes
+            cloture_veille = meta.get("chartPreviousClose") or (series_closes[-2] if len(series_closes) >= 2 else cours)
+            var_pct = round(((cours - cloture_veille) / cloture_veille) * 100, 2) if cloture_veille else 0.0
+
+            vol_actuel = volumes[-1] if volumes else 0
+            vol_hist = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
+            vol_moy20 = (sum(vol_hist) / len(vol_hist)) if vol_hist else 0
+            vol_ratio = round(vol_actuel / vol_moy20, 1) if vol_moy20 > 0 else 1.0
+
             last_20 = series_closes[-20:]
             sma20 = sum(last_20) / 20
             variance = sum((x - sma20) ** 2 for x in last_20) / 20
@@ -262,7 +271,8 @@ def analyser_donnees_marche(ticker):
 
             return {
                 "ticker": ticker, "nom": nom_complet, "devise": devise, "marche": place,
-                "premarket": est_premarket, "cours": round(cours, 2), "sma20": round(sma20, 2),
+                "premarket": est_premarket, "cours": round(cours, 2), "var_pct": var_pct,
+                "vol_ratio": vol_ratio, "sma20": round(sma20, 2),
                 "boll_sup": round(boll_sup, 2), "boll_inf": round(boll_inf, 2),
                 "macd": round(macd, 3), "signal": round(signal, 3),
                 "hist": round(hist, 3), "hist_prev": round(hist_prev, 3),
@@ -288,12 +298,13 @@ def formater_fiche_opportunite(d, titre="📈 OPPORTUNITÉ D'ACHAT DÉTECTÉE"):
     if sl_bas >= sl_haut:
         sl_bas = round(sl_haut * 0.985, 2)
     rr = round(max(objectif - cours, 0.01) / max(cours - sl_haut, 0.01), 1)
+    infos_vol = f" ({d['var_pct']:+}% | Vol {d['vol_ratio']}x)" if d.get("vol_ratio", 1) >= 2.0 else f" ({d.get('var_pct', 0):+}%)"
 
     return (
         f"{titre}\n"
         f"🏢 Action : {d['nom']} ({d['ticker']})\n"
         f"🏛️ Marché : {d['marche']}\n"
-        f"💵 Cours actuel : {cours} {sym}\n"
+        f"💵 Cours actuel : {cours} {sym}{infos_vol}\n"
         f"🟢 Fourchette d'achat : {achat_bas} {sym} – {achat_haut} {sym}\n"
         f"🎯 Objectif de cours : {objectif} {sym}\n"
         f"🛑 Stop-Loss : {sl_bas} {sym} – {sl_haut} {sym}\n"
@@ -306,14 +317,15 @@ def obtenir_watchlist_complete():
 
 def decouvrir_actions_marche():
     screeners = [
-        "day_losers", "most_actives", "aggressive_small_caps",
-        "growth_technology_stocks", "small_cap_gainers", "undervalued_growth_stocks",
+        "day_gainers", "eu_day_gainers", "aggressive_small_caps",
+        "small_cap_gainers", "day_losers", "most_actives",
+        "growth_technology_stocks", "undervalued_growth_stocks",
         "eu_day_losers", "eu_most_actives"
     ]
     trouves = []
     for scr in screeners:
         try:
-            url = f"https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds={scr}&count=15"
+            url = f"https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds={scr}&count=30"
             r = _YF_SESSION.get(url, timeout=10)
             if r.ok:
                 quotes = r.json().get("finance", {}).get("result", [{}])[0].get("quotes", [])
@@ -324,18 +336,28 @@ def decouvrir_actions_marche():
                         trouves.append(sym)
         except Exception:
             pass
-        time.sleep(0.3)
+        time.sleep(0.25)
     return list(dict.fromkeys(trouves))
 
-def est_opportunite_interessante(d):
+def evaluer_signal_achat(d):
     if not d:
-        return False
+        return None
     cours = d["cours"]
+    potentiel = d["resistance"] >= cours * 1.04
+
+    # 1. Décollage Momentum + Volume anormal (+8% à +25% avec volume >= 3x la moyenne 20j)
+    decollage_momentum = (8.0 <= d.get("var_pct", 0) <= 25.0) and (d.get("vol_ratio", 0) >= 3.0) and (cours > d["sma20"])
+    if decollage_momentum and potentiel:
+        return f"🚀 DÉCOLLAGE MOMENTUM (+{d['var_pct']}% | Vol {d['vol_ratio']}x)"
+
+    # 2. Rebond technique sur support / Bollinger basse ou croisement MACD haussier
     zone_basse = (cours <= d["support"] * 1.05) or (cours <= d["boll_inf"] * 1.03)
     macd_reprend = d["hist"] > d["hist_prev"]
     tendance_hausse = (cours > d["sma20"]) and (d["hist"] > 0) and (d["hist_prev"] <= 0)
-    potentiel = d["resistance"] >= cours * 1.04
-    return ((zone_basse and macd_reprend) or tendance_hausse) and potentiel
+    if ((zone_basse and macd_reprend) or tendance_hausse) and potentiel:
+        return "📈 OPPORTUNITÉ D'ACHAT DÉTECTÉE"
+
+    return None
 
 _TG_SESSION = requests.Session()
 
@@ -351,18 +373,20 @@ def scanner_opportunites(chat_id, force=False):
     date_str = datetime.now().strftime("%Y-%m-%d")
     scans = charger_json("scans_envoyes.json", {})
     deja_envoyes = set(scans.get(date_str, []))
-    actions = list(dict.fromkeys(obtenir_watchlist_complete() + decouvrir_actions_marche()))
+    decouvertes = decouvrir_actions_marche()
+    actions = list(dict.fromkeys(decouvertes + obtenir_watchlist_complete()))
     if not force and (datetime.now().hour < 14 or (datetime.now().hour == 14 and datetime.now().minute < 30)):
         actions = [a for a in actions if "." in a]
     random.shuffle(actions)
     trouvees = 0
-    for ticker in actions[:90]:
+    for ticker in actions[:110]:
         if not force and ticker in deja_envoyes:
             continue
-        time.sleep(0.35)
+        time.sleep(0.3)
         d = analyser_donnees_marche(ticker)
-        if est_opportunite_interessante(d):
-            envoyer_message_telegram(chat_id, formater_fiche_opportunite(d))
+        titre_signal = evaluer_signal_achat(d)
+        if titre_signal:
+            envoyer_message_telegram(chat_id, formater_fiche_opportunite(d, titre=titre_signal))
             deja_envoyes.add(ticker)
             scans[date_str] = list(deja_envoyes)
             sauvegarder_json("scans_envoyes.json", scans)
@@ -392,6 +416,8 @@ def generer_top_smallcaps_fr():
             score += 4.0
         if d["cours"] > d["sma20"] and d["hist"] > 0:
             score += 3.0
+        if d.get("vol_ratio", 0) >= 2.5 and d.get("var_pct", 0) >= 4.0:
+            score += 5.0
         classement.append((score, potentiel_pct, d))
     classement.sort(key=lambda x: x[0], reverse=True)
     top3 = classement[:3]
@@ -551,12 +577,12 @@ def traiter_message(chat_id, texte):
 
     if cmd == "/start":
         msg = (
-            f"🤖 AlphaTrader IA actif (24h/24 + Backup GitHub) !\n"
+            f"🤖 AlphaTrader IA actif (24h/24 + Momentum + Backup GitHub) !\n"
             f"🆔 Ton Chat ID : `{chat_id}`\n\n"
             "Commandes :\n"
             "• /analyse TICKER : Fiche complète chiffrée\n"
             "• /recherche NOM : Trouver le ticker d'une action\n"
-            "• /scan : Lancer une détection immédiate\n"
+            "• /scan : Détection immédiate (Rebonds + Décollages)\n"
             "• /smallcaps : Top 3 Small & Mid Caps FR\n"
             "• /matin | /us : Point marché Europe / US\n"
             "• /achat TICKER PRIX [TP] [SL] : Ajouter au portefeuille\n"
@@ -573,7 +599,7 @@ def traiter_message(chat_id, texte):
     elif cmd == "/recherche" and len(parts) >= 2:
         envoyer_message_telegram(chat_id, rechercher_ticker(" ".join(parts[1:])))
     elif cmd == "/scan":
-        envoyer_message_telegram(chat_id, "🔍 Scan du marché en cours...")
+        envoyer_message_telegram(chat_id, "🔍 Scan du marché en cours (Rebonds + Décollages volumes)...")
         if scanner_opportunites(chat_id, force=True) == 0:
             envoyer_message_telegram(chat_id, "Aucune nouvelle opportunité franche détectée à cet instant.")
     elif cmd == "/smallcaps":
