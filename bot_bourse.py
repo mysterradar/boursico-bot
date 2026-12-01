@@ -53,6 +53,17 @@ def charger_cles():
 
 TELEGRAM_TOKEN, GEMINI_API_KEY = charger_cles()
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+DEFAULT_CHAT_ID = os.environ.get("CHAT_ID", "").strip()
+
+def obtenir_chat_id():
+    if DEFAULT_CHAT_ID:
+        return DEFAULT_CHAT_ID
+    if os.path.exists("chat_id.txt"):
+        with open("chat_id.txt", "r") as f:
+            cid = f.read().strip()
+            if cid:
+                return cid
+    return ""
 
 def _push_fichier_github(nom_fichier, contenu_str):
     if not GITHUB_TOKEN:
@@ -540,7 +551,8 @@ def traiter_message(chat_id, texte):
 
     if cmd == "/start":
         msg = (
-            "🤖 AlphaTrader IA actif (24h/24 + Backup GitHub) !\n\n"
+            f"🤖 AlphaTrader IA actif (24h/24 + Backup GitHub) !\n"
+            f"🆔 Ton Chat ID : `{chat_id}`\n\n"
             "Commandes :\n"
             "• /analyse TICKER : Fiche complète chiffrée\n"
             "• /recherche NOM : Trouver le ticker d'une action\n"
@@ -640,6 +652,8 @@ def traiter_message(chat_id, texte):
 def main():
     threading.Thread(target=demarrer_serveur_keepalive, daemon=True).start()
     restaurer_depuis_github()
+    if DEFAULT_CHAT_ID:
+        print(f"🆔 Chat ID chargé depuis les variables d'environnement : {DEFAULT_CHAT_ID}")
     while True:
         try:
             me = _TG_SESSION.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getMe", timeout=15).json()
@@ -675,9 +689,8 @@ def main():
                         f.write(str(chat_id))
                     traiter_message(chat_id, texte)
 
-            if os.path.exists("chat_id.txt"):
-                with open("chat_id.txt", "r") as f:
-                    chat_id = f.read().strip()
+            chat_id = obtenir_chat_id()
+            if chat_id:
                 maintenant = datetime.now()
                 date_str = maintenant.strftime("%Y-%m-%d")
                 heure_str = maintenant.strftime("%H:%M")
