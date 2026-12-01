@@ -1,11 +1,15 @@
 import os
 import json
 import time
+import base64
 import random
 import threading
 import requests
 from datetime import datetime
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+GITHUB_REPO = "mysterradar/boursico-bot"
+FICHIERS_PERSISTANTS = {"portefeuille.json", "alertes.json", "watchlist.json"}
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -48,19 +52,73 @@ def charger_cles():
     return lignes[0], lignes[1]
 
 TELEGRAM_TOKEN, GEMINI_API_KEY = charger_cles()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+
+def _push_fichier_github(nom_fichier, contenu_str):
+    if not GITHUB_TOKEN:
+        return
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{nom_fichier}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+    try:
+        sha = None
+        r_get = requests.get(url, headers=headers, timeout=10)
+        if r_get.status_code == 200:
+            sha = r_get.json().get("sha")
+        payload = {
+            "message": f"Auto-save {nom_fichier}",
+            "content": base64.b64encode(contenu_str.encode("utf-8")).decode("utf-8"),
+            "branch": "main"
+        }
+        if sha:
+            payload["sha"] = sha
+        r_put = requests.put(url, headers=headers, json=payload, timeout=15)
+        if r_put.status_code in (200, 201):
+            print(f"☁️ Sauvegarde GitHub OK : {nom_fichier}")
+        else:
+            print(f"[Erreur GitHub PUT {nom_fichier}] {r_put.status_code} {r_put.text[:120]}")
+    except Exception as e:
+        print(f"[Erreur sync GitHub {nom_fichier}] {e}")
+
+def restaurer_depuis_github():
+    if not GITHUB_TOKEN:
+        return
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+    for nom_fichier in FICHIERS_PERSISTANTS:
+        try:
+            url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{nom_fichier}"
+            r = requests.get(url, headers=headers, timeout=10)
+            if r.status_code == 200:
+                b64 = r.json().get("content", "")
+                contenu = base64.b64decode(b64).decode("utf-8")
+                with open(nom_fichier, "w", encoding="utf-8") as f:
+                    f.write(contenu)
+                print(f"📥 Restauré depuis GitHub : {nom_fichier}")
+        except Exception as e:
+            print(f"[Erreur restauration GitHub {nom_fichier}] {e}")
 
 def charger_json(nom_fichier, defaut):
     if os.path.exists(nom_fichier):
         try:
-            with open(nom_fichier, "r") as f:
+            with open(nom_fichier, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
     return defaut
 
 def sauvegarder_json(nom_fichier, data):
-    with open(nom_fichier, "w") as f:
-        json.dump(data, f, indent=2)
+    contenu_str = json.dumps(data, indent=2, ensure_ascii=False)
+    with open(nom_fichier, "w", encoding="utf-8") as f:
+        f.write(contenu_str)
+    if nom_fichier in FICHIERS_PERSISTANTS and GITHUB_TOKEN:
+        threading.Thread(target=_push_fichier_github, args=(nom_fichier, contenu_str), daemon=True).start()
 
 _CACHE_MODELES = {"liste": None, "expire": 0}
 
@@ -482,7 +540,7 @@ def traiter_message(chat_id, texte):
 
     if cmd == "/start":
         msg = (
-            "🤖 AlphaTrader IA actif (24h/24 sur serveur) !\n\n"
+            "🤖 AlphaTrader IA actif (24h/24 + Backup GitHub) !\n\n"
             "Commandes :\n"
             "• /analyse TICKER : Fiche complète chiffrée\n"
             "• /recherche NOM : Trouver le ticker d'une action\n"
@@ -581,6 +639,7 @@ def traiter_message(chat_id, texte):
 
 def main():
     threading.Thread(target=demarrer_serveur_keepalive, daemon=True).start()
+    restaurer_depuis_github()
     while True:
         try:
             me = _TG_SESSION.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getMe", timeout=15).json()
