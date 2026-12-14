@@ -230,6 +230,7 @@ def analyser_donnees_marche(ticker):
 
             est_premarket = False
             pre_price = meta.get("preMarketPrice")
+            pre_pct = meta.get("preMarketChangePercent")
             reg_price = meta.get("regularMarketPrice")
             market_state = meta.get("marketState", "")
 
@@ -243,10 +244,16 @@ def analyser_donnees_marche(ticker):
                 cours = closes[-1]
 
             series_closes = closes[:-1] + [cours] if est_premarket else closes
-            cloture_veille = meta.get("chartPreviousClose") or (series_closes[-2] if len(series_closes) >= 2 else cours)
-            var_pct = round(((cours - cloture_veille) / cloture_veille) * 100, 2) if cloture_veille else 0.0
+            cloture_veille = reg_price if est_premarket and reg_price else (meta.get("chartPreviousClose") or (series_closes[-2] if len(series_closes) >= 2 else cours))
 
-            vol_actuel = volumes[-1] if volumes else 0
+            if est_premarket and pre_pct is not None:
+                var_pct = round(float(pre_pct), 2)
+            elif cloture_veille:
+                var_pct = round(((cours - cloture_veille) / cloture_veille) * 100, 2)
+            else:
+                var_pct = 0.0
+
+            vol_actuel = (meta.get("preMarketVolume") or 0) if est_premarket else (volumes[-1] if volumes else 0)
             vol_hist = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
             vol_moy20 = (sum(vol_hist) / len(vol_hist)) if vol_hist else 0
             vol_ratio = round(vol_actuel / vol_moy20, 1) if vol_moy20 > 0 else 1.0
@@ -346,12 +353,22 @@ def evaluer_signal_achat(d):
     if not d:
         return None
     cours = d["cours"]
+    var_pct = d.get("var_pct", 0)
+    maintenant = datetime.now()
+    fenetre_premarket = (13 <= maintenant.hour < 15) or (maintenant.hour == 15 and maintenant.minute <= 35)
+
+    # 1. Décollage Pre-Market US entre 13h00 et 15h35 (>= +8%, sans plafond haut)
+    if d.get("premarket") and fenetre_premarket and var_pct >= 8.0:
+        return f"🌅 DÉCOLLAGE PRE-MARKET US (+{var_pct}%)"
+
     potentiel = d["resistance"] >= cours * 1.04
 
-    decollage_momentum = (8.0 <= d.get("var_pct", 0) <= 25.0) and (d.get("vol_ratio", 0) >= 3.0) and (cours > d["sma20"])
+    # 2. Décollage Momentum + Volume anormal en séance (+8% à +25% avec volume >= 3x la moyenne 20j)
+    decollage_momentum = (8.0 <= var_pct <= 25.0) and (d.get("vol_ratio", 0) >= 3.0) and (cours > d["sma20"])
     if decollage_momentum and potentiel:
-        return f"🚀 DÉCOLLAGE MOMENTUM (+{d['var_pct']}% | Vol {d['vol_ratio']}x)"
+        return f"🚀 DÉCOLLAGE MOMENTUM (+{var_pct}% | Vol {d['vol_ratio']}x)"
 
+    # 3. Rebond technique sur support / Bollinger basse ou croisement MACD haussier
     zone_basse = (cours <= d["support"] * 1.05) or (cours <= d["boll_inf"] * 1.03)
     macd_reprend = d["hist"] > d["hist_prev"]
     tendance_hausse = (cours > d["sma20"]) and (d["hist"] > 0) and (d["hist_prev"] <= 0)
@@ -376,7 +393,8 @@ def scanner_opportunites(chat_id, force=False):
     deja_envoyes = set(scans.get(date_str, []))
     decouvertes = decouvrir_actions_marche()
     actions = list(dict.fromkeys(decouvertes + obtenir_watchlist_complete()))
-    if not force and (datetime.now().hour < 14 or (datetime.now().hour == 14 and datetime.now().minute < 30)):
+    # Avant 13h00, scanner uniquement les actions européennes ; à partir de 13h00, inclure les actions US (Pre-Market)
+    if not force and datetime.now().hour < 13:
         actions = [a for a in actions if "." in a]
     random.shuffle(actions)
     trouvees = 0
@@ -578,12 +596,12 @@ def traiter_message(chat_id, texte):
 
     if cmd == "/start":
         msg = (
-            f"🤖 AlphaTrader IA actif (24h/24 + Momentum + Backup GitHub) !\n"
+            f"🤖 AlphaTrader IA actif (24h/24 + Pre-Market US + Backup GitHub) !\n"
             f"🆔 Ton Chat ID : `{chat_id}`\n\n"
             "Commandes :\n"
             "• /analyse TICKER : Fiche complète chiffrée\n"
             "• /recherche NOM : Trouver le ticker d'une action\n"
-            "• /scan : Détection immédiate (Rebonds + Décollages)\n"
+            "• /scan : Détection immédiate (Rebonds + Pre-Market + Momentum)\n"
             "• /smallcaps : Top 3 Small & Mid Caps FR\n"
             "• /matin | /us : Point marché Europe / US\n"
             "• /achat TICKER PRIX [TP] [SL] : Ajouter au portefeuille\n"
@@ -600,7 +618,7 @@ def traiter_message(chat_id, texte):
     elif cmd == "/recherche" and len(parts) >= 2:
         envoyer_message_telegram(chat_id, rechercher_ticker(" ".join(parts[1:])))
     elif cmd == "/scan":
-        envoyer_message_telegram(chat_id, "🔍 Scan du marché en cours (Rebonds + Décollages volumes)...")
+        envoyer_message_telegram(chat_id, "🔍 Scan du marché en cours (Rebonds + Pre-Market + Momentum)...")
         if scanner_opportunites(chat_id, force=True) == 0:
             envoyer_message_telegram(chat_id, "Aucune nouvelle opportunité franche détectée à cet instant.")
     elif cmd == "/smallcaps":
@@ -616,137 +634,4 @@ def traiter_message(chat_id, texte):
         ticker = parts[1].upper()
         pru = float(parts[2].replace(",", "."))
         tp = float(parts[3].replace(",", ".")) if len(parts) >= 4 else round(pru * 1.08, 2)
-        sl = float(parts[4].replace(",", ".")) if len(parts) >= 5 else round(pru * 0.95, 2)
-        trail_pct = round((pru - sl) / pru, 4) if sl < pru else 0.05
-        ptf = charger_json("portefeuille.json", {})
-        ptf[ticker] = {"pru": pru, "tp": tp, "sl": sl, "max_cours": pru, "trail_pct": trail_pct}
-        sauvegarder_json("portefeuille.json", ptf)
-        envoyer_message_telegram(chat_id, f"✅ Position enregistrée : {ticker} à {pru}\n🎯 TP : {tp} | 🛑 Trailing SL : {sl} (-{round(trail_pct*100, 1)}% suiveur)")
-    elif cmd == "/vente" and len(parts) >= 2:
-        ticker = parts[1].upper()
-        ptf = charger_json("portefeuille.json", {})
-        if ticker in ptf:
-            del ptf[ticker]
-            sauvegarder_json("portefeuille.json", ptf)
-            envoyer_message_telegram(chat_id, f"✅ Position {ticker} retirée du suivi.")
-        else:
-            envoyer_message_telegram(chat_id, f"ℹ️ {ticker} n'est pas dans ton portefeuille.")
-    elif cmd == "/portefeuille":
-        ptf = charger_json("portefeuille.json", {})
-        if not ptf:
-            envoyer_message_telegram(chat_id, "💼 Ton portefeuille suivi est vide (/achat TICKER PRIX).")
-        else:
-            lignes = ["💼 PORTEFEUILLE SUIVI (Trailing Stop actif) :"]
-            for tk, p in ptf.items():
-                d = analyser_donnees_marche(tk)
-                actuel = f" → Actuel : {d['cours']} ({round(((d['cours'] - p['pru']) / p['pru']) * 100, 2):+}%)" if d else ""
-                securise = " 🛡️" if p.get("sl", 0) >= p["pru"] else ""
-                lignes.append(f"• {tk} : PRU {p['pru']} | TP {p['tp']} | SL {p['sl']}{securise}{actuel}")
-            envoyer_message_telegram(chat_id, "\n".join(lignes))
-    elif cmd == "/alerte" and len(parts) >= 3:
-        ticker = parts[1].upper()
-        cible = float(parts[2].replace(",", "."))
-        d = analyser_donnees_marche(ticker)
-        sens = "haut" if (not d or cible >= d["cours"]) else "bas"
-        alertes = charger_json("alertes.json", [])
-        alertes.append({"ticker": ticker, "prix": cible, "sens": sens})
-        sauvegarder_json("alertes.json", alertes)
-        envoyer_message_telegram(chat_id, f"🔔 Alerte enregistrée sur {ticker} à {cible}.")
-    elif cmd == "/alertes":
-        alertes = charger_json("alertes.json", [])
-        envoyer_message_telegram(chat_id, "Aucune alerte active." if not alertes else "🔔 ALERTES ACTIVES :\n" + "\n".join([f"• {a['ticker']} : {a['prix']}" for a in alertes]))
-    elif cmd == "/suppr" and len(parts) >= 2:
-        ticker = parts[1].upper()
-        sauvegarder_json("alertes.json", [a for a in charger_json("alertes.json", []) if a["ticker"] != ticker])
-        envoyer_message_telegram(chat_id, f"🗑️ Alertes supprimées pour {ticker}.")
-    elif cmd == "/ajouter" and len(parts) >= 2:
-        ticker = parts[1].upper()
-        wl = charger_json("watchlist.json", [])
-        if ticker not in wl:
-            wl.append(ticker)
-            sauvegarder_json("watchlist.json", wl)
-        envoyer_message_telegram(chat_id, f"➕ {ticker} ajouté à ta watchlist.")
-    elif cmd == "/retirer" and len(parts) >= 2:
-        ticker = parts[1].upper()
-        sauvegarder_json("watchlist.json", [x for x in charger_json("watchlist.json", []) if x != ticker])
-        envoyer_message_telegram(chat_id, f"➖ {ticker} retiré de ta watchlist.")
-    elif cmd == "/liste":
-        wl = obtenir_watchlist_complete()
-        envoyer_message_telegram(chat_id, f"📋 Watchlist ({len(wl)} valeurs) :\n" + ", ".join(wl))
-    else:
-        envoyer_message_telegram(chat_id, "❓ Commande non reconnue. Tape /start pour voir les commandes boursières.")
-
-def main():
-    threading.Thread(target=demarrer_serveur_keepalive, daemon=True).start()
-    restaurer_depuis_github()
-    if DEFAULT_CHAT_ID:
-        print(f"🆔 Chat ID chargé depuis les variables d'environnement : {DEFAULT_CHAT_ID}")
-    while True:
-        try:
-            me = _TG_SESSION.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getMe", timeout=15).json()
-            print(f"✅ Connecté avec succès au Bot Telegram : @{me.get('result', {}).get('username', 'Bot')}")
-            break
-        except Exception as e:
-            print(f"[Tentative connexion Telegram] {e}")
-            time.sleep(5)
-
-    print("🚀 BoursicoBot est en ligne 24h/24 !")
-    last_id = 0
-    dernier_scan = 0
-    dernier_check_alertes = 0
-    dernier_matin = ""
-    dernier_us = ""
-    dernier_smallcaps = ""
-    dernier_bilan = ""
-
-    while True:
-        try:
-            r = _TG_SESSION.get(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
-                params={"offset": last_id + 1, "timeout": 15},
-                timeout=25
-            ).json()
-            for upd in r.get("result", []):
-                last_id = upd["update_id"]
-                msg = upd.get("message", {})
-                chat_id = msg.get("chat", {}).get("id")
-                texte = msg.get("text", "")
-                if chat_id and texte:
-                    with open("chat_id.txt", "w") as f:
-                        f.write(str(chat_id))
-                    traiter_message(chat_id, texte)
-
-            chat_id = obtenir_chat_id()
-            if chat_id:
-                maintenant = datetime.now()
-                date_str = maintenant.strftime("%Y-%m-%d")
-                heure_str = maintenant.strftime("%H:%M")
-                ts = time.time()
-
-                if maintenant.weekday() < 5:
-                    if "08:40" <= heure_str <= "11:00" and dernier_matin != date_str:
-                        envoyer_message_telegram(chat_id, generer_point_marche("europe"))
-                        dernier_matin = date_str
-                    if "15:10" <= heure_str <= "16:30" and dernier_us != date_str:
-                        envoyer_message_telegram(chat_id, generer_point_marche("us"))
-                        dernier_us = date_str
-                    if "17:00" <= heure_str <= "17:45" and dernier_smallcaps != date_str:
-                        envoyer_message_telegram(chat_id, generer_top_smallcaps_fr())
-                        dernier_smallcaps = date_str
-                    if maintenant.weekday() == 4 and "17:35" <= heure_str <= "18:15" and dernier_bilan != date_str:
-                        envoyer_message_telegram(chat_id, generer_bilan_hebdo())
-                        dernier_bilan = date_str
-                    if 8 <= maintenant.hour <= 22 and ts - dernier_scan >= 1200:
-                        scanner_opportunites(chat_id)
-                        dernier_scan = ts
-
-                if ts - dernier_check_alertes >= 300:
-                    verifier_alertes_et_ventes(chat_id)
-                    dernier_check_alertes = ts
-        except Exception as e:
-            if "Read timed out" not in str(e):
-                print(f"[Erreur boucle] {e}")
-            time.sleep(5)
-
-if __name__ == "__main__":
-    main()
+        sl = float(parts[4].replace(",", ".")) if len(parts) >= 5 else round(pru *
